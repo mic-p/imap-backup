@@ -725,17 +725,27 @@ def with_filename_suffix(path: Path, suffix: str, max_len: int) -> Path:
     return path.with_name(f"{new_stem}{ext}")
 
 
-def resolve_eml_path(path: Path, sha: str, max_len: int) -> Tuple[Path, bool]:
-    """Reuse matching messages and never select an occupied name with different contents."""
+def save_eml(path: Path, data: bytes, sha: str, max_len: int) -> Tuple[Path, bool]:
+    """Return the saved path and whether an existing message was reused."""
     candidate = path
     number = 1
-    while candidate.exists():
-        if file_sha256(candidate) == sha:
-            return candidate, True
+    while True:
+        if not os.path.lexists(candidate):
+            try:
+                atomic_write_bytes(candidate, data)
+                return candidate, False
+            except FileExistsError:
+                # Another writer claimed this name after the existence check.
+                pass
+        try:
+            if candidate.is_file() and file_sha256(candidate) == sha:
+                return candidate, True
+        except OSError:
+            # An unreadable file still owns its name.
+            pass
         suffix = "_dup" if number == 1 else f"_dup{number}"
         candidate = with_filename_suffix(path, suffix, max_len)
         number += 1
-    return candidate, False
 
 
 def atomic_write_bytes(target: Path, data: bytes) -> None:
@@ -746,13 +756,16 @@ def atomic_write_bytes(target: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_name, target)
-    except Exception:
+        # Windows rename refuses an existing destination. POSIX rename replaces it.
+        if os.name == "nt":
+            os.rename(tmp_name, target)
+        else:
+            os.link(tmp_name, target)
+    finally:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
-        raise
 
 
 def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -1489,14 +1502,13 @@ class BackupWorker(WorkerBase):
                                 skipped_count += 1
                                 status = "already_saved"
                             else:
-                                target_path, already_saved = resolve_eml_path(
-                                    target_path, sha, self.cfg.filename_max_length
+                                target_path, already_saved = save_eml(
+                                    target_path, raw, sha, self.cfg.filename_max_length
                                 )
                                 if already_saved:
                                     skipped_count += 1
                                     status = "already_saved"
                                 else:
-                                    atomic_write_bytes(target_path, raw)
                                     if target_path.stat().st_size != len(raw):
                                         raise RuntimeError(tr("error_size_verify_failed"))
                                     if file_sha256(target_path) != sha:
